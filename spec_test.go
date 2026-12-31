@@ -294,6 +294,15 @@ func (s *SpecSuite) TestSetBeforeBlankLines(c *C) {
 	c.Check(n.Render(), Equals, "machine a\n  login la\n  password pa\n  account x\n\nmachine b\n  login lb\n")
 }
 
+func (s *SpecSuite) TestUnset(c *C) {
+	n := mustParse(c, "machine a\n  login la\n  account x\n  password pa\nmachine b login lb account y password pb\n")
+	n.Machine("a").Unset("account")
+	n.Machine("b").Unset("ACCOUNT")
+	c.Check(n.Render(), Equals, "machine a\n  login la\n  password pa\nmachine b login lb password pb\n")
+	n.Machine("a").Unset("missing")
+	c.Check(mustParse(c, n.Render()).Machine("a").Get("password"), Equals, "pa")
+}
+
 // Saving
 
 func (s *SpecSuite) TestSaveFollowsSymlink(c *C) {

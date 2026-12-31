@@ -263,6 +263,11 @@ func (m *Machine) Set(name, value string) {
 	m.node.Set(name, value)
 }
 
+// Unset removes a property from the entry.
+func (m *Machine) Unset(name string) {
+	m.node.Unset(name)
+}
+
 // Node returns the macro's syntax tree node.
 func (m *Macro) Node() *ast.Macro {
 	return m.node

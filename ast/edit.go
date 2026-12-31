@@ -64,6 +64,22 @@ func (m *Machine) Set(key, value string) *Property {
 	return p
 }
 
+// Unset removes every property with the given key, matched
+// case-insensitively, along with the whitespace before each.
+func (m *Machine) Unset(key string) {
+	var body []Node
+	for _, n := range m.Body {
+		if p, ok := n.(*Property); ok && strings.EqualFold(p.Key.Text, key) {
+			if k := len(body) - 1; k >= 0 && isTrivia(body[k], Whitespace) {
+				body = body[:k]
+			}
+			continue
+		}
+		body = append(body, n)
+	}
+	m.Body = body
+}
+
 // indent returns the indentation of the first property that starts a line,
 // or two spaces when no property does.
 func (m *Machine) indent() string {
