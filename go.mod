@@ -1,6 +1,6 @@
-module github.com/jdx/go-netrc
+module github.com/dokku/go-netrc
 
-go 1.20
+go 1.27.0
 
 require gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c
 

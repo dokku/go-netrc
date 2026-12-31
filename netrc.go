@@ -1,264 +1,274 @@
+// Package netrc reads, edits and writes netrc files.
+//
+// Parsing follows the format described by GNU inetutils and implemented by
+// curl, including curl's quoted strings and macdef blocks. Edits keep every
+// byte of the file that they do not touch, so comments and formatting
+// survive a Parse, Set and Save cycle.
+//
+// The file is held as a syntax tree from the ast package, available through
+// AST, for edits this package does not offer.
 package netrc
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
-	"io"
-	"io/ioutil"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"regexp"
+	"fmt"
 	"strings"
-	"unicode"
+
+	"github.com/dokku/go-netrc/ast"
 )
 
-// ErrInvalidNetrc means there was an error parsing the netrc file
+// ErrInvalidNetrc means there was an error parsing the netrc file. Errors
+// returned by Parse and ParseString for malformed input wrap it, along with
+// the ast.ErrorList describing each problem.
 var ErrInvalidNetrc = errors.New("Invalid netrc")
 
 // Netrc file
 type Netrc struct {
-	Path     string
-	machines Machines
-	tokens   []string
+	Path string
+
+	file     *ast.File
+	machines map[*ast.Machine]*Machine
+	macros   map[*ast.Macro]*Macro
 }
 
-// Machine from the netrc file
+// Machine is a machine or default entry.
 type Machine struct {
-	Name      string
+	// Name is the machine name, or "default" for the default entry. It
+	// reflects the file when the Machine is looked up; changing it does not
+	// change the file.
+	Name string
+	// IsDefault is true for the default entry.
 	IsDefault bool
-	tokens    []string
+
+	node *ast.Machine
 }
+
+// Machines is a list of machine entries.
 type Machines []*Machine
+
+// Macro is a macdef entry. Name and Body reflect the file when the Macro is
+// looked up; changing them does not change the file.
+type Macro struct {
+	Name string
+	// Body is the macro's text: every line after the macdef line up to the
+	// empty line that ends it. Each line keeps its line ending.
+	Body string
+
+	node *ast.Macro
+}
 
 // New creates and returns a new empty Netrc for writing to.
 func New(p string) *Netrc {
-	return &Netrc{machines: make(Machines, 0, 20), Path: p}
+	return &Netrc{Path: p, file: &ast.File{}}
 }
 
-// Parse the netrc file at the given path
-// It returns a Netrc instance
+// Parse the netrc file at the given path. Files ending in .gpg are decrypted
+// with gpg.
 func Parse(path string) (*Netrc, error) {
-	file, err := read(path)
+	data, err := read(path)
 	if err != nil {
 		return nil, err
 	}
-	netrc, err := parse(lex(file))
+	n, err := ParseString(string(data))
 	if err != nil {
 		return nil, err
 	}
-	netrc.Path = path
-	return netrc, nil
+	n.Path = path
+	return n, nil
 }
 
 // ParseString behaves just like Parse, but can be used to parse netrc data
 // without loading it from a file.
 func ParseString(contents string) (*Netrc, error) {
-	r := strings.NewReader(contents)
-	netrc, err := parse(lex(r))
+	f, err := ast.Parse(contents)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidNetrc, err)
 	}
-	return netrc, nil
+	return FromAST(f), nil
 }
 
-// Machine gets a machine by name
+// FromAST wraps a syntax tree.
+func FromAST(f *ast.File) *Netrc {
+	return &Netrc{file: f}
+}
+
+// AST returns the file's syntax tree. Changes to it are reflected by every
+// other method.
+func (n *Netrc) AST() *ast.File {
+	return n.file
+}
+
+func (n *Netrc) machine(node *ast.Machine) *Machine {
+	if n.machines == nil {
+		n.machines = map[*ast.Machine]*Machine{}
+	}
+	m, ok := n.machines[node]
+	if !ok {
+		m = &Machine{node: node}
+		n.machines[node] = m
+	}
+	m.Name = node.NameText()
+	m.IsDefault = node.IsDefault()
+	return m
+}
+
+func (n *Netrc) macro(node *ast.Macro) *Macro {
+	if n.macros == nil {
+		n.macros = map[*ast.Macro]*Macro{}
+	}
+	m, ok := n.macros[node]
+	if !ok {
+		m = &Macro{node: node}
+		n.macros[node] = m
+	}
+	m.Name = node.NameText()
+	m.Body = node.Body()
+	return m
+}
+
+// Machines returns the machine entries, including the default entry, in file
+// order.
 func (n *Netrc) Machines() Machines {
-	return n.machines
+	nodes := n.file.Machines()
+	out := make(Machines, 0, len(nodes))
+	for _, node := range nodes {
+		out = append(out, n.machine(node))
+	}
+	return out
 }
 
-
-// Machine gets a machine by name
+// Machine returns the first machine whose name matches, ignoring case as
+// hostnames do. The default entry is returned for the name "default". It
+// returns nil when nothing matches.
 func (n *Netrc) Machine(name string) *Machine {
-	for _, m := range n.machines {
-		if m.Name == name {
-			return m
-		}
+	if node := n.file.Machine(name); node != nil {
+		return n.machine(node)
 	}
 	return nil
 }
 
-// AddMachine adds a machine
-func (n *Netrc) AddMachine(name, login, password string) {
-	machine := n.Machine(name)
-	if machine == nil {
-		machine = &Machine{}
-		n.machines = append(n.machines, machine)
-	}
-	machine.Name = name
-	machine.tokens = []string{"machine ", name, "\n"}
-	machine.Set("login", login)
-	machine.Set("password", password)
-}
-
-// RemoveMachine remove a machine
-func (n *Netrc) RemoveMachine(name string) {
-	for i, machine := range n.machines {
-		if machine.Name == name {
-			n.machines = append(n.machines[:i], n.machines[i+1:]...)
-			// continue removing but start over since the indexes changed
-			n.RemoveMachine(name)
-			return
+// MachineOrDefault returns the machine matching name, or the default entry
+// when no machine matches, the way netrc clients look up credentials. It
+// returns nil when neither exists.
+func (n *Netrc) MachineOrDefault(name string) *Machine {
+	for _, node := range n.file.Machines() {
+		if !node.IsDefault() && strings.EqualFold(node.NameText(), name) {
+			return n.machine(node)
 		}
 	}
+	if node := n.file.Default(); node != nil {
+		return n.machine(node)
+	}
+	return nil
+}
+
+// AddMachine adds a machine with a login and password. When the machine
+// already exists, its login and password are updated in place and the rest of
+// the entry is kept.
+func (n *Netrc) AddMachine(name, login, password string) {
+	node := n.file.Machine(name)
+	if node == nil {
+		node = n.file.AddMachine(name)
+	}
+	node.Set("login", login)
+	node.Set("password", password)
+}
+
+// RemoveMachine removes every machine whose name matches, ignoring case.
+func (n *Netrc) RemoveMachine(name string) {
+	for _, node := range n.file.Machines() {
+		if strings.EqualFold(node.NameText(), name) {
+			n.file.Remove(node)
+			delete(n.machines, node)
+		}
+	}
+}
+
+// Macros returns the macdef entries in file order.
+func (n *Netrc) Macros() []*Macro {
+	var out []*Macro
+	for _, node := range n.file.Macros() {
+		out = append(out, n.macro(node))
+	}
+	return out
+}
+
+// Macro returns the first macro with the given name, or nil. Macro names are
+// case-sensitive.
+func (n *Netrc) Macro(name string) *Macro {
+	if node := n.file.Macro(name); node != nil {
+		return n.macro(node)
+	}
+	return nil
+}
+
+// SetMacro defines a macro, replacing the body of an existing macro with the
+// same name or adding a new one at the end of the file. A missing final
+// newline is added to the body. The name must be a single word, and the body
+// cannot contain an empty line, since an empty line ends a macro.
+func (n *Netrc) SetMacro(name, body string) error {
+	if node := n.file.Macro(name); node != nil {
+		if err := node.SetBody(body); err != nil {
+			return err
+		}
+		n.macro(node)
+		return nil
+	}
+	_, err := n.file.AddMacro(name, body)
+	return err
+}
+
+// RemoveMacro removes every macro with the given name.
+func (n *Netrc) RemoveMacro(name string) {
+	for _, node := range n.file.Macros() {
+		if node.NameText() == name {
+			n.file.Remove(node)
+			delete(n.macros, node)
+		}
+	}
+}
+
+// Format rewrites the file's layout: one property per line with consistent
+// indentation and a blank line between entries. See ast.Format.
+func (n *Netrc) Format() {
+	ast.Format(n.file)
 }
 
 // Render out the netrc file to a string
 func (n *Netrc) Render() string {
-	var b bytes.Buffer
-	for _, token := range n.tokens {
-		b.WriteString(token)
-	}
-	for _, machine := range n.machines {
-		for _, token := range machine.tokens {
-			b.WriteString(token)
-		}
-	}
-	return b.String()
+	return n.file.String()
 }
 
-// Save the file to disk
-func (n *Netrc) Save() error {
-	body := []byte(n.Render())
-	if filepath.Ext(n.Path) == ".gpg" {
-		cmd := exec.Command("gpg", "-a", "--batch", "--default-recipient-self", "-e")
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return err
-		}
-		stdin.Write(body)
-		stdin.Close()
-		cmd.Stderr = os.Stderr
-		body, err = cmd.Output()
-		if err != nil {
-			return err
-		}
-	}
-	return ioutil.WriteFile(n.Path, body, 0600)
+// Node returns the entry's syntax tree node.
+func (m *Machine) Node() *ast.Machine {
+	return m.node
 }
 
-func read(path string) (io.Reader, error) {
-	if filepath.Ext(path) == ".gpg" {
-		cmd := exec.Command("gpg", "--batch", "--quiet", "--decrypt", path)
-		cmd.Stderr = os.Stderr
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, err
-		}
-		err = cmd.Start()
-		if err != nil {
-			return nil, err
-		}
-		return stdout, nil
-	}
-	return os.Open(path)
-}
-
-func lex(file io.Reader) []string {
-	commentRe := regexp.MustCompile("(^#|\\s+#)")
-	scanner := bufio.NewScanner(file)
-	scanner.Split(func(data []byte, eof bool) (int, []byte, error) {
-		var loc []int
-		if eof && len(data) == 0 {
-			return 0, nil, nil
-		}
-		inWhitespace := unicode.IsSpace(rune(data[0]))
-		for i, c := range data {
-			if c == '#' {
-				// line might have a comment
-				// but if our regexp returns nil, keep going
-				loc = commentRe.FindIndex(data)
-				if loc != nil && loc[0] == 0 {
-					// currently in a comment
-					i = bytes.IndexByte(data, '\n')
-					if i == -1 {
-						// no newline at end
-						if !eof {
-							return 0, nil, nil
-						}
-						i = len(data)
-					}
-					for i < len(data) {
-						if !unicode.IsSpace(rune(data[i])) {
-							break
-						}
-						i++
-					}
-					return i, data[0:i], nil
-				}
-			}
-			if unicode.IsSpace(rune(c)) != inWhitespace {
-				return i, data[0:i], nil
-			}
-		}
-		if eof {
-			return len(data), data, nil
-		}
-		return 0, nil, nil
-	})
-	tokens := make([]string, 0, 100)
-	for scanner.Scan() {
-		tokens = append(tokens, scanner.Text())
-	}
-	return tokens
-}
-
-func parse(tokens []string) (*Netrc, error) {
-	n := &Netrc{}
-	n.machines = make(Machines, 0, 20)
-	var machine *Machine
-	for i, token := range tokens {
-		// group tokens into machines
-		if token == "machine" || token == "default" {
-			// start new group
-			machine = &Machine{}
-			n.machines = append(n.machines, machine)
-			if token == "default" {
-				machine.IsDefault = true
-				machine.Name = "default"
-			} else {
-				machine.Name = tokens[i+2]
-			}
-		}
-		if machine == nil {
-			n.tokens = append(n.tokens, token)
-		} else {
-			machine.tokens = append(machine.tokens, token)
-		}
-	}
-	return n, nil
-}
-
-// Get a property from a machine
+// Get returns the value of a property (login, password or account). Keys
+// match case-insensitively. When a key appears more than once, the first
+// occurrence wins. It returns "" when the property is missing.
 func (m *Machine) Get(name string) string {
-	i := 4
-	if m.IsDefault {
-		i = 2
+	p := m.node.Property(name)
+	if p == nil || p.Value == nil {
+		return ""
 	}
-	for {
-		if i+2 >= len(m.tokens) {
-			return ""
-		}
-		if m.tokens[i] == name {
-			return m.tokens[i+2]
-		}
-		i = i + 4
-	}
+	return p.Value.Text()
 }
 
-// Set a property on the machine
+// Set sets the value of a property. An existing key is updated in place,
+// otherwise the key is added at the end of the entry using the indentation
+// the entry already uses. Values are quoted when they need to be. Only login,
+// password and account are read back by Get.
 func (m *Machine) Set(name, value string) {
-	i := 4
-	if m.IsDefault {
-		i = 2
-	}
-	for i+2 < len(m.tokens) {
-		if m.tokens[i] == name {
-			m.tokens[i+2] = value
-			return
-		}
-		i = i + 4
-	}
-	m.tokens = append(m.tokens, "  ", name, " ", value, "\n")
+	m.node.Set(name, value)
+}
+
+// Unset removes a property from the entry.
+func (m *Machine) Unset(name string) {
+	m.node.Unset(name)
+}
+
+// Node returns the macro's syntax tree node.
+func (m *Macro) Node() *ast.Macro {
+	return m.node
 }
