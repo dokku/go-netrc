@@ -22,14 +22,13 @@ func formatIndent(text, indent string) (string, bool) {
 
 // indentFor returns the property indentation the editor's options ask for.
 func indentFor(opts *formattingOptions) string {
-	if opts == nil {
+	// Both fields are required, so a missing tab size means the client sent
+	// no real options.
+	if opts == nil || opts.TabSize <= 0 {
 		return ast.FormatIndent
 	}
 	if !opts.InsertSpaces {
 		return "\t"
-	}
-	if opts.TabSize <= 0 {
-		return ast.FormatIndent
 	}
 	return strings.Repeat(" ", opts.TabSize)
 }
