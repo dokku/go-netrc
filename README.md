@@ -1,6 +1,10 @@
-# go-netrc [![GoDoc](https://godoc.org/github.com/jdx/go-netrc?status.svg)](http://godoc.org/github.com/jdx/go-netrc) [![CircleCI](https://dl.circleci.com/status-badge/img/gh/jdx/go-netrc/tree/main.svg?style=svg)](https://dl.circleci.com/status-badge/redirect/gh/jdx/go-netrc/tree/main)
+# go-netrc [![Go Reference](https://pkg.go.dev/badge/github.com/dokku/go-netrc.svg)](https://pkg.go.dev/github.com/dokku/go-netrc) [![CI](https://github.com/dokku/go-netrc/actions/workflows/ci.yml/badge.svg)](https://github.com/dokku/go-netrc/actions/workflows/ci.yml)
 
-A netrc parser for Go.
+A netrc parser for Go. This is a maintained fork of [jdx/go-netrc](https://github.com/jdx/go-netrc), which is archived.
+
+```shell
+go get github.com/dokku/go-netrc
+```
 
 # Usage
 

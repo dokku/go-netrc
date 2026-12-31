@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"io/ioutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -152,7 +151,7 @@ func (n *Netrc) Save() error {
 			return err
 		}
 	}
-	return ioutil.WriteFile(n.Path, body, 0600)
+	return os.WriteFile(n.Path, body, 0600)
 }
 
 func read(path string) (io.Reader, error) {
