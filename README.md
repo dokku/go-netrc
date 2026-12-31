@@ -72,3 +72,31 @@ n.RemoveMacro("init")
 ```
 
 `SetMacro` rejects a name that isn't a single word and a body containing an empty line, since an empty line would end the macro early.
+
+## Syntax tree
+
+The `ast` package parses a file into a lossless, editable tree. Printing an unmodified tree reproduces the source byte for byte, every node records its byte offset, and parsing recovers from syntax errors so tools still get a tree for a broken file.
+
+```go
+f, err := ast.Parse(src) // err is an ast.ErrorList; f is usable either way
+for _, m := range f.Machines() {
+	if p := m.Property("password"); p != nil && p.Value != nil {
+		fmt.Println(m.NameText(), p.Value.Text(), p.Value.Pos())
+	}
+}
+f.Machine("example.com").Property("login").Value.SetText("new-user")
+ast.Format(f) // one property per line, a blank line between entries
+fmt.Print(f.String())
+```
+
+`netrc.Netrc` is built on the same tree: `AST()` returns it and `FromAST` wraps one.
+
+## Language server
+
+The `lsp` package is a Language Server Protocol server for netrc files, with diagnostics (syntax errors, duplicate entries and properties, a misplaced or repeated `default`, properties outside an entry, unknown tokens, missing values and unterminated macros), keyword completion, hover, a document outline, semantic highlighting and formatting.
+
+```go
+err := lsp.Serve(ctx, os.Stdin, os.Stdout, lsp.Options{Version: version})
+```
+
+The [netrc](https://github.com/dokku/netrc) CLI serves it with `netrc lsp`.
