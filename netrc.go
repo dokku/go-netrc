@@ -1,473 +1,461 @@
+// Package netrc reads, edits and writes netrc files.
+//
+// Parsing follows the format described by GNU inetutils and implemented by
+// curl, including curl's quoted strings and macdef blocks. Edits keep every
+// byte of the file that they do not touch, so comments and formatting
+// survive a Parse, Set and Save cycle.
 package netrc
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
-	"io"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unicode"
 )
 
-// ErrInvalidNetrc means there was an error parsing the netrc file
+// ErrInvalidNetrc means there was an error parsing the netrc file. Errors
+// returned by Parse and ParseString for malformed input wrap it.
 var ErrInvalidNetrc = errors.New("Invalid netrc")
 
 // Netrc file
 type Netrc struct {
-	Path     string
-	machines Machines
-	tokens   []string
-}
+	Path string
 
-// Machine from the netrc file
-type Machine struct {
-	Name      string
-	IsDefault bool
-	tokens    []string
+	// preamble holds the tokens before the first entry.
+	preamble []token
+	blocks   []block
 }
-type Machines []*Machine
 
 // New creates and returns a new empty Netrc for writing to.
 func New(p string) *Netrc {
-	return &Netrc{machines: make(Machines, 0, 20), Path: p}
+	return &Netrc{Path: p}
 }
 
-// Parse the netrc file at the given path
-// It returns a Netrc instance
+// Parse the netrc file at the given path. Files ending in .gpg are decrypted
+// with gpg.
 func Parse(path string) (*Netrc, error) {
-	file, err := read(path)
+	data, err := read(path)
 	if err != nil {
 		return nil, err
 	}
-	netrc, err := parse(lex(file))
+	n, err := parse(string(data))
 	if err != nil {
 		return nil, err
 	}
-	netrc.Path = path
-	return netrc, nil
+	n.Path = path
+	return n, nil
 }
 
 // ParseString behaves just like Parse, but can be used to parse netrc data
 // without loading it from a file.
 func ParseString(contents string) (*Netrc, error) {
-	r := strings.NewReader(contents)
-	netrc, err := parse(lex(r))
+	return parse(contents)
+}
+
+func parse(contents string) (*Netrc, error) {
+	tokens, err := lex(contents)
 	if err != nil {
 		return nil, err
 	}
-	return netrc, nil
+	n := &Netrc{}
+	var current block
+	for _, t := range tokens {
+		if t.kind == tokKeyword {
+			switch keywordOf(t.text) {
+			case "machine":
+				current = &Machine{}
+				n.blocks = append(n.blocks, current)
+			case "default":
+				current = &Machine{Name: "default", IsDefault: true}
+				n.blocks = append(n.blocks, current)
+			case "macdef":
+				current = &Macro{}
+				n.blocks = append(n.blocks, current)
+			}
+		}
+		if current == nil {
+			n.preamble = append(n.preamble, t)
+		} else {
+			list := current.tokenList()
+			*list = append(*list, t)
+		}
+	}
+
+	// Comment lines above an entry belong to that entry, not to the one
+	// before it.
+	for i := 1; i < len(n.blocks); i++ {
+		prev := n.blocks[i-1].tokenList()
+		keep, move := splitTrailingComments(*prev)
+		if len(move) > 0 {
+			*prev = keep
+			next := n.blocks[i].tokenList()
+			*next = append(move, *next...)
+		}
+	}
+
+	nl := n.newline()
+	for _, b := range n.blocks {
+		switch b := b.(type) {
+		case *Machine:
+			b.nl = nl
+			if !b.IsDefault {
+				for _, t := range b.tokens {
+					if t.kind == tokName {
+						b.Name = unquote(t.text)
+						break
+					}
+				}
+			}
+		case *Macro:
+			for _, t := range b.tokens {
+				switch t.kind {
+				case tokName:
+					b.Name = t.text
+				case tokMacroBody:
+					b.Body = macroBody(t.text)
+				}
+			}
+		}
+	}
+	return n, nil
 }
 
-// Machine gets a machine by name
+// splitTrailingComments splits off the comment lines, and the lines after
+// them, at the end of an entry. A comment on the same line as the entry's last
+// value stays with the entry.
+func splitTrailingComments(tokens []token) ([]token, []token) {
+	r := len(tokens)
+	for r > 0 && (tokens[r-1].kind == tokWhitespace || tokens[r-1].kind == tokComment) {
+		r--
+	}
+	seenNewline := false
+	for j := r; j < len(tokens); j++ {
+		t := tokens[j]
+		if t.kind == tokWhitespace && strings.Contains(t.text, "\n") {
+			seenNewline = true
+			continue
+		}
+		if t.kind != tokComment || !seenNewline {
+			continue
+		}
+		// tokens[j-1] is whitespace ending the previous line; split it after
+		// its last newline so the comment's indentation moves with it.
+		ws := tokens[j-1].text
+		cut := strings.LastIndexByte(ws, '\n') + 1
+		keep := append([]token{}, tokens[:j-1]...)
+		keep = append(keep, token{tokWhitespace, ws[:cut]})
+		var move []token
+		if cut < len(ws) {
+			move = append(move, token{tokWhitespace, ws[cut:]})
+		}
+		move = append(move, tokens[j:]...)
+		return keep, move
+	}
+	return tokens, nil
+}
+
+// Machines returns the machine entries, including the default entry, in file
+// order.
 func (n *Netrc) Machines() Machines {
-	return n.machines
+	machines := make(Machines, 0, len(n.blocks))
+	for _, b := range n.blocks {
+		if m, ok := b.(*Machine); ok {
+			machines = append(machines, m)
+		}
+	}
+	return machines
 }
 
-
-// Machine gets a machine by name
+// Machine returns the first machine whose name matches, ignoring case as
+// hostnames do. The default entry is returned for the name "default". It
+// returns nil when nothing matches.
 func (n *Netrc) Machine(name string) *Machine {
-	for _, m := range n.machines {
-		if m.Name == name {
+	for _, b := range n.blocks {
+		if m, ok := b.(*Machine); ok && strings.EqualFold(m.Name, name) {
 			return m
 		}
 	}
 	return nil
 }
 
-// AddMachine adds a machine
-func (n *Netrc) AddMachine(name, login, password string) {
-	machine := n.Machine(name)
-	if machine == nil {
-		n.ensureTrailingNewline()
-		machine = &Machine{}
-		n.machines = append(n.machines, machine)
-	}
-	machine.Name = name
-	machine.tokens = []string{"machine", " ", quoteIfNeeded(name), "\n"}
-	machine.Set("login", login)
-	machine.Set("password", password)
-}
-
-// ensureTrailingNewline guarantees the most recent token ends with "\n"
-// so that a newly appended machine starts on its own line.
-func (n *Netrc) ensureTrailingNewline() {
-	tokens := &n.tokens
-	if len(n.machines) > 0 {
-		tokens = &n.machines[len(n.machines)-1].tokens
-	}
-	if len(*tokens) == 0 {
-		return
-	}
-	last := (*tokens)[len(*tokens)-1]
-	if !strings.HasSuffix(last, "\n") {
-		*tokens = append(*tokens, "\n")
-	}
-}
-
-// RemoveMachine remove a machine
-func (n *Netrc) RemoveMachine(name string) {
-	for i, machine := range n.machines {
-		if machine.Name == name {
-			n.machines = append(n.machines[:i], n.machines[i+1:]...)
-			// continue removing but start over since the indexes changed
-			n.RemoveMachine(name)
-			return
+// MachineOrDefault returns the machine matching name, or the default entry
+// when no machine matches, the way netrc clients look up credentials. It
+// returns nil when neither exists.
+func (n *Netrc) MachineOrDefault(name string) *Machine {
+	var fallback *Machine
+	for _, b := range n.blocks {
+		m, ok := b.(*Machine)
+		if !ok {
+			continue
+		}
+		if m.IsDefault {
+			if fallback == nil {
+				fallback = m
+			}
+			continue
+		}
+		if strings.EqualFold(m.Name, name) {
+			return m
 		}
 	}
+	return fallback
+}
+
+// AddMachine adds a machine with a login and password. When the machine
+// already exists, its login and password are updated in place and the rest of
+// the entry is kept.
+func (n *Netrc) AddMachine(name, login, password string) {
+	if m := n.Machine(name); m != nil {
+		m.Set("login", login)
+		m.Set("password", password)
+		return
+	}
+	n.sealEnd()
+	nl := n.newline()
+	m := &Machine{
+		Name: name,
+		nl:   nl,
+		tokens: []token{
+			{tokKeyword, "machine"},
+			{tokWhitespace, " "},
+			{tokName, quoteIfNeeded(name)},
+			{tokWhitespace, nl},
+		},
+	}
+	n.blocks = append(n.blocks, m)
+	m.Set("login", login)
+	m.Set("password", password)
+}
+
+// RemoveMachine removes every machine whose name matches, ignoring case.
+func (n *Netrc) RemoveMachine(name string) {
+	kept := n.blocks[:0]
+	for _, b := range n.blocks {
+		if m, ok := b.(*Machine); ok && strings.EqualFold(m.Name, name) {
+			continue
+		}
+		kept = append(kept, b)
+	}
+	n.blocks = kept
+}
+
+// Macros returns the macdef entries in file order.
+func (n *Netrc) Macros() []*Macro {
+	var macros []*Macro
+	for _, b := range n.blocks {
+		if m, ok := b.(*Macro); ok {
+			macros = append(macros, m)
+		}
+	}
+	return macros
+}
+
+// Macro returns the first macro with the given name, or nil. Macro names are
+// case-sensitive.
+func (n *Netrc) Macro(name string) *Macro {
+	for _, b := range n.blocks {
+		if m, ok := b.(*Macro); ok && m.Name == name {
+			return m
+		}
+	}
+	return nil
+}
+
+var emptyLineRe = regexp.MustCompile(`^\r*\n|\n\r*\n`)
+
+// SetMacro defines a macro, replacing the body of an existing macro with the
+// same name or adding a new one at the end of the file. A missing final
+// newline is added to the body. The name must be a single word, and the body
+// cannot contain an empty line, since an empty line ends a macro.
+func (n *Netrc) SetMacro(name, body string) error {
+	if name == "" || strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("invalid macro name %q: must be a single word", name)
+	}
+	if body != "" && !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	if emptyLineRe.MatchString(body) {
+		return fmt.Errorf("invalid body for macro %q: an empty line would end the macro early", name)
+	}
+
+	nl := n.newline()
+	raw := nl + body + nl
+	if m := n.Macro(name); m != nil {
+		for i, t := range m.tokens {
+			if t.kind == tokMacroBody {
+				m.tokens[i].text = raw
+			}
+		}
+		m.Body = body
+		return nil
+	}
+
+	n.sealEnd()
+	n.blocks = append(n.blocks, &Macro{
+		Name: name,
+		Body: body,
+		tokens: []token{
+			{tokKeyword, "macdef"},
+			{tokWhitespace, " "},
+			{tokName, name},
+			{tokMacroBody, raw},
+		},
+	})
+	return nil
+}
+
+// RemoveMacro removes every macro with the given name.
+func (n *Netrc) RemoveMacro(name string) {
+	kept := n.blocks[:0]
+	for _, b := range n.blocks {
+		if m, ok := b.(*Macro); ok && m.Name == name {
+			continue
+		}
+		kept = append(kept, b)
+	}
+	n.blocks = kept
+}
+
+// sealEnd makes sure text appended after the last entry starts on its own
+// line and, after an unterminated macro, outside the macro's body.
+func (n *Netrc) sealEnd() {
+	list := &n.preamble
+	if len(n.blocks) > 0 {
+		list = n.blocks[len(n.blocks)-1].tokenList()
+	}
+	if len(*list) == 0 {
+		return
+	}
+	nl := n.newline()
+
+	// A login or password with no value would take the next token, so give
+	// it an explicit empty value before anything is appended.
+	k := len(*list) - 1
+	for k >= 0 && (*list)[k].kind == tokWhitespace {
+		k--
+	}
+	if k >= 0 && (*list)[k].kind == tokKeyword {
+		if kw := keywordOf((*list)[k].text); kw == "login" || kw == "password" {
+			rest := append([]token{{tokWhitespace, " "}, {tokValue, `""`}}, (*list)[k+1:]...)
+			*list = append((*list)[:k+1], rest...)
+		}
+	}
+
+	last := &(*list)[len(*list)-1]
+	if last.kind == tokMacroBody {
+		for !macroTerminated(last.text) {
+			last.text += nl
+		}
+		return
+	}
+	if !strings.HasSuffix(last.text, "\n") {
+		*list = append(*list, token{tokWhitespace, nl})
+	}
+}
+
+// newline returns "\r\n" for files that use it, and "\n" otherwise.
+func (n *Netrc) newline() string {
+	check := func(tokens []token) bool {
+		for _, t := range tokens {
+			if (t.kind == tokWhitespace || t.kind == tokMacroBody) && strings.Contains(t.text, "\r\n") {
+				return true
+			}
+		}
+		return false
+	}
+	if check(n.preamble) {
+		return "\r\n"
+	}
+	for _, b := range n.blocks {
+		if check(*b.tokenList()) {
+			return "\r\n"
+		}
+	}
+	return "\n"
 }
 
 // Render out the netrc file to a string
 func (n *Netrc) Render() string {
-	var b bytes.Buffer
-	for _, token := range n.tokens {
-		b.WriteString(token)
+	var b strings.Builder
+	for _, t := range n.preamble {
+		b.WriteString(t.text)
 	}
-	for _, machine := range n.machines {
-		for _, token := range machine.tokens {
-			b.WriteString(token)
+	for _, blk := range n.blocks {
+		for _, t := range *blk.tokenList() {
+			b.WriteString(t.text)
 		}
 	}
 	return b.String()
 }
 
-// Save the file to disk
+// Save writes the file to disk with 0600 permissions, encrypting it with gpg
+// when the path ends in .gpg. The file is replaced atomically, and a symlink
+// at the path is followed rather than replaced.
 func (n *Netrc) Save() error {
 	body := []byte(n.Render())
 	if filepath.Ext(n.Path) == ".gpg" {
 		cmd := exec.Command("gpg", "-a", "--batch", "--default-recipient-self", "-e")
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return err
-		}
-		stdin.Write(body)
-		stdin.Close()
+		cmd.Stdin = bytes.NewReader(body)
 		cmd.Stderr = os.Stderr
-		body, err = cmd.Output()
+		out, err := cmd.Output()
 		if err != nil {
-			return err
+			return fmt.Errorf("encrypting %s: %w", n.Path, err)
 		}
+		body = out
 	}
-	return os.WriteFile(n.Path, body, 0600)
+	return writeFileAtomic(n.Path, body, 0600)
 }
 
-func read(path string) (io.Reader, error) {
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".tmp-*")
+	if err != nil {
+		// The directory may not be writable even though the file is.
+		return os.WriteFile(target, data, perm)
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func read(path string) ([]byte, error) {
 	if filepath.Ext(path) == ".gpg" {
 		cmd := exec.Command("gpg", "--batch", "--quiet", "--decrypt", path)
 		cmd.Stderr = os.Stderr
-		stdout, err := cmd.StdoutPipe()
+		out, err := cmd.Output()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("decrypting %s: %w", path, err)
 		}
-		err = cmd.Start()
-		if err != nil {
-			return nil, err
-		}
-		return stdout, nil
+		return out, nil
 	}
-	return os.Open(path)
-}
-
-func lex(file io.Reader) []string {
-	commentRe := regexp.MustCompile("(^#|\\s+#)")
-	scanner := bufio.NewScanner(file)
-	scanner.Split(func(data []byte, eof bool) (int, []byte, error) {
-		var loc []int
-		if eof && len(data) == 0 {
-			return 0, nil, nil
-		}
-		if data[0] == '"' {
-			for i := 1; i < len(data); i++ {
-				if data[i] == '\\' && i+1 < len(data) {
-					i++
-					continue
-				}
-				if data[i] == '"' {
-					return i + 1, data[:i+1], nil
-				}
-			}
-			if eof {
-				return len(data), data, nil
-			}
-			return 0, nil, nil
-		}
-		inWhitespace := unicode.IsSpace(rune(data[0]))
-		for i, c := range data {
-			if c == '#' {
-				// line might have a comment
-				// but if our regexp returns nil, keep going
-				loc = commentRe.FindIndex(data)
-				if loc != nil && loc[0] == 0 {
-					// currently in a comment
-					i = bytes.IndexByte(data, '\n')
-					if i == -1 {
-						// no newline at end
-						if !eof {
-							return 0, nil, nil
-						}
-						i = len(data)
-					}
-					for i < len(data) {
-						if !unicode.IsSpace(rune(data[i])) {
-							break
-						}
-						i++
-					}
-					return i, data[0:i], nil
-				}
-			}
-			if unicode.IsSpace(rune(c)) != inWhitespace {
-				return i, data[0:i], nil
-			}
-		}
-		if eof {
-			return len(data), data, nil
-		}
-		return 0, nil, nil
-	})
-	tokens := make([]string, 0, 100)
-	for scanner.Scan() {
-		tokens = append(tokens, scanner.Text())
-	}
-	return tokens
-}
-
-func parse(tokens []string) (*Netrc, error) {
-	n := &Netrc{}
-	n.machines = make(Machines, 0, 20)
-	var machine *Machine
-	for i, token := range tokens {
-		// group tokens into machines
-		if token == "machine" || token == "default" {
-			// start new group
-			machine = &Machine{}
-			n.machines = append(n.machines, machine)
-			if token == "default" {
-				machine.IsDefault = true
-				machine.Name = "default"
-			} else {
-				machine.Name = unquote(tokens[i+2])
-			}
-		}
-		if machine == nil {
-			n.tokens = append(n.tokens, token)
-		} else {
-			machine.tokens = append(machine.tokens, token)
-		}
-	}
-	return n, nil
-}
-
-// Get a property from a machine
-func (m *Machine) Get(name string) string {
-	if k := m.findKey(name); k != -1 {
-		if v := m.findValueAfter(k); v != -1 {
-			return unquote(m.tokens[v])
-		}
-	}
-	return ""
-}
-
-// unquote decodes a possibly-quoted netrc value. A quoted value is wrapped in
-// double quotes and may contain the escapes \", \\, \n, \r, \t. For any other
-// \x sequence the backslash is preserved literally so hand-edited values like
-// "\q" round-trip as \q rather than being silently corrupted to q. A bare
-// value is returned unchanged.
-func unquote(value string) string {
-	if len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"' {
-		return value
-	}
-	inner := value[1 : len(value)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c != '\\' || i+1 >= len(inner) {
-			b.WriteByte(c)
-			continue
-		}
-		i++
-		switch inner[i] {
-		case 'n':
-			b.WriteByte('\n')
-		case 'r':
-			b.WriteByte('\r')
-		case 't':
-			b.WriteByte('\t')
-		case '"', '\\':
-			b.WriteByte(inner[i])
-		default:
-			b.WriteByte('\\')
-			b.WriteByte(inner[i])
-		}
-	}
-	return b.String()
-}
-
-// Set a property on the machine
-func (m *Machine) Set(name, value string) {
-	encoded := quoteIfNeeded(value)
-	if k := m.findKey(name); k != -1 {
-		if v := m.findValueAfter(k); v != -1 {
-			m.tokens[v] = encoded
-			return
-		}
-	}
-	indent := detectIndent(m.tokens)
-	separator := "\n" + indent
-	if n := len(m.tokens); n > 0 {
-		last := m.tokens[n-1]
-		if !strings.HasSuffix(last, separator) {
-			if strings.HasSuffix(last, "\n") {
-				m.tokens[n-1] = last + indent
-			} else {
-				m.tokens = append(m.tokens, separator)
-			}
-		}
-	}
-	m.tokens = append(m.tokens, name, " ", encoded, "\n")
-}
-
-// detectIndent returns the indent string used after newlines in the given
-// tokens. It looks for the substring after the last "\n" in any token; if
-// that substring is non-empty and entirely whitespace, it's treated as the
-// file's indent style. Falls back to two spaces when nothing is detected.
-func detectIndent(tokens []string) string {
-	for _, tok := range tokens {
-		idx := strings.LastIndex(tok, "\n")
-		if idx < 0 || idx == len(tok)-1 {
-			continue
-		}
-		candidate := tok[idx+1:]
-		allWhitespace := true
-		for _, r := range candidate {
-			if !unicode.IsSpace(r) {
-				allWhitespace = false
-				break
-			}
-		}
-		if allWhitespace {
-			return candidate
-		}
-	}
-	return "  "
-}
-
-// isWhitespaceOrComment reports whether a token contributes only formatting,
-// either pure whitespace or a lexer-produced comment. Lexer comment tokens
-// always have leading whitespace (trailing comment) or contain a newline
-// (leading comment terminated by newline). Programmatic value tokens whose
-// first rune is '#' (e.g. a password set to "#secret") have neither, so they
-// are not classified as comments.
-func isWhitespaceOrComment(s string) bool {
-	if s == "" {
-		return true
-	}
-	hashIdx := strings.IndexByte(s, '#')
-	if hashIdx == -1 {
-		for _, r := range s {
-			if !unicode.IsSpace(r) {
-				return false
-			}
-		}
-		return true
-	}
-	for _, r := range s[:hashIdx] {
-		if !unicode.IsSpace(r) {
-			return false
-		}
-	}
-	if hashIdx > 0 {
-		return true
-	}
-	return strings.ContainsRune(s, '\n')
-}
-
-// findKey returns the index in m.tokens of the property key matching name,
-// or -1 if not present. It skips the machine declaration ("machine <name>"
-// or "default") and any whitespace-or-comment tokens that may appear
-// between properties.
-func (m *Machine) findKey(name string) int {
-	skip := 2
-	if m.IsDefault {
-		skip = 1
-	}
-	start := len(m.tokens)
-	seen := 0
-	for i, t := range m.tokens {
-		if isWhitespaceOrComment(t) {
-			continue
-		}
-		seen++
-		if seen == skip {
-			start = i + 1
-			break
-		}
-	}
-	expectKey := true
-	for i := start; i < len(m.tokens); i++ {
-		if isWhitespaceOrComment(m.tokens[i]) {
-			continue
-		}
-		if expectKey && m.tokens[i] == name {
-			return i
-		}
-		expectKey = !expectKey
-	}
-	return -1
-}
-
-// findValueAfter returns the index of the value token that follows the key
-// at index k, skipping whitespace-or-comment tokens, or -1 if none.
-func (m *Machine) findValueAfter(k int) int {
-	for j := k + 1; j < len(m.tokens); j++ {
-		if !isWhitespaceOrComment(m.tokens[j]) {
-			return j
-		}
-	}
-	return -1
-}
-
-// quoteIfNeeded returns value as a netrc token. Values containing whitespace,
-// double quotes, or backslashes are wrapped in double quotes and escaped using
-// curl-compatible escapes (\", \\, \n, \r, \t). Other values pass through
-// unchanged so files with simple credentials round-trip byte-for-byte.
-func quoteIfNeeded(value string) string {
-	if !needsQuoting(value) {
-		return value
-	}
-	var b strings.Builder
-	b.Grow(2*len(value) + 2)
-	b.WriteByte('"')
-	for i := 0; i < len(value); i++ {
-		switch c := value[i]; c {
-		case '"':
-			b.WriteString(`\"`)
-		case '\\':
-			b.WriteString(`\\`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			b.WriteByte(c)
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
-}
-
-func needsQuoting(value string) bool {
-	for i := 0; i < len(value); i++ {
-		switch value[i] {
-		case ' ', '\t', '\n', '\r', '"', '\\':
-			return true
-		}
-	}
-	return false
+	return os.ReadFile(path)
 }

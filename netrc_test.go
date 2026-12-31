@@ -59,7 +59,7 @@ func (s *NetrcSuite) TestAddExisting(c *C) {
 	f, err := netrc.Parse("./examples/login.netrc")
 	c.Assert(err, IsNil)
 	f.AddMachine("api.heroku.com", "l", "p")
-	c.Check(f.Render(), Equals, "# this is my login netrc\nmachine api.heroku.com\n  login l\n  password p\n")
+	c.Check(f.Render(), Equals, "# this is my login netrc\nmachine api.heroku.com\n  login l # this is my username\n  password p\n")
 }
 
 func (s *NetrcSuite) TestRemove(c *C) {
@@ -135,7 +135,7 @@ func (s *NetrcSuite) TestSetNewPropertyOnNewlineless(c *C) {
 	c.Check(m.Get("login"), Equals, "l")
 	c.Check(m.Get("password"), Equals, "p")
 	c.Check(m.Get("account"), Equals, "acct")
-	c.Check(f.Render(), Equals, "machine m\nlogin l\npassword p\n  account acct\n")
+	c.Check(f.Render(), Equals, "machine m\nlogin l\npassword p\naccount acct\n")
 }
 
 func (s *NetrcSuite) TestSetPreservesTabIndent(c *C) {
