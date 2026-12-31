@@ -172,14 +172,14 @@ func TestSemanticTokens(t *testing.T) {
 
 func TestFormatting(t *testing.T) {
 	d := newDocument("", 0, "machine a login la password pa\n")
-	edits := d.formatting()
+	edits := d.formatting(nil)
 	if len(edits) != 1 || edits[0].NewText != "machine a\n  login la\n  password pa\n" || edits[0].Range.End != (Position{1, 0}) {
 		t.Errorf("edits = %+v", edits)
 	}
-	if got := newDocument("", 0, edits[0].NewText).formatting(); len(got) != 0 {
+	if got := newDocument("", 0, edits[0].NewText).formatting(nil); len(got) != 0 {
 		t.Errorf("formatted file should need no edits: %+v", got)
 	}
-	if got := newDocument("", 0, "machine a password \"open").formatting(); len(got) != 0 {
+	if got := newDocument("", 0, "machine a password \"open").formatting(nil); len(got) != 0 {
 		t.Errorf("broken file should not be formatted: %+v", got)
 	}
 }
@@ -320,16 +320,20 @@ func TestServeSession(t *testing.T) {
 	if r := c.request("textDocument/documentSymbol", doc); !strings.Contains(string(r), `"name":"a"`) {
 		t.Errorf("symbols = %s", r)
 	}
-	if r := c.request("textDocument/semanticTokens/full", doc); !strings.HasPrefix(string(r), `{"data":[0,0,7,0,0`) {
+	if r := c.request("textDocument/semanticTokens/full", doc); !strings.Contains(string(r), `"data":[0,0,7,0,0`) {
 		t.Errorf("semantic tokens = %s", r)
 	}
 	if r := c.request("textDocument/formatting", doc); !strings.Contains(string(r), `machine a\n  login la\n  password pa\n`) {
 		t.Errorf("formatting = %s", r)
 	}
 
+	if r := c.request("workspace/symbol", map[string]any{"query": "a"}); !strings.Contains(string(r), `"name":"a"`) {
+		t.Errorf("workspace symbols = %s", r)
+	}
+
 	c.nextID++
 	id := c.nextID
-	c.send("workspace/symbol", &id, map[string]any{"query": ""})
+	c.send("textDocument/moniker", &id, doc)
 	if e := c.recv()["error"]; !strings.Contains(string(e), "-32601") {
 		t.Errorf("unknown method error = %s", e)
 	}

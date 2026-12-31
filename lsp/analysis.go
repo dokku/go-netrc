@@ -17,10 +17,16 @@ type document struct {
 	file    *ast.File
 	errs    ast.ErrorList
 	index   *lineIndex
+
+	findings []finding // computed on first use
 }
 
 func newDocument(uri string, version int, text string) *document {
-	d := &document{uri: uri, version: version, text: text, index: newLineIndex(text)}
+	return newDocumentEnc(uri, version, text, encodingUTF16)
+}
+
+func newDocumentEnc(uri string, version int, text, enc string) *document {
+	d := &document{uri: uri, version: version, text: text, index: newLineIndexEnc(text, enc)}
 	f, err := ast.Parse(text)
 	d.file = f
 	var list ast.ErrorList
@@ -32,121 +38,6 @@ func newDocument(uri string, version int, text string) *document {
 
 func (d *document) span(n ast.Node) Range {
 	return d.index.rangeOf(n.Pos(), n.End())
-}
-
-// Diagnostics
-
-const source = "netrc"
-
-// Diagnostics returns the problems in netrc source.
-func Diagnostics(text string) []Diagnostic {
-	return newDocument("", 0, text).diagnostics()
-}
-
-func (d *document) diagnostics() []Diagnostic {
-	out := []Diagnostic{}
-	add := func(severity, start, end int, format string, args ...any) {
-		out = append(out, Diagnostic{
-			Range:    d.index.rangeOf(start, end),
-			Severity: severity,
-			Source:   source,
-			Message:  fmt.Sprintf(format, args...),
-		})
-	}
-
-	for _, e := range d.errs {
-		// The position is in the range; drop the "line N: " prefix.
-		msg := e.Msg
-		if i := strings.Index(msg, ": "); i != -1 && strings.HasPrefix(msg, "line ") {
-			msg = msg[i+2:]
-		}
-		add(SeverityError, e.Offset, e.End, "%s", msg)
-	}
-
-	checkStray := func(nodes []ast.Node, where string) {
-		for _, n := range nodes {
-			switch n := n.(type) {
-			case *ast.Property:
-				add(SeverityWarning, n.Pos(), n.End(), "%s %s is not part of a machine entry and is ignored", n.Key.Name(), where)
-			case *ast.Trivia:
-				if n.Kind == ast.Junk {
-					add(SeverityWarning, n.Pos(), n.End(), "unknown token %q is ignored", n.Text)
-				}
-			}
-		}
-	}
-	checkStray(d.file.Header, "before the first entry")
-
-	machines := map[string]*ast.Machine{}
-	macros := map[string]*ast.Macro{}
-	var firstDefault *ast.Machine
-	for _, e := range d.file.Entries {
-		switch e := e.(type) {
-		case *ast.Machine:
-			if e.IsDefault() {
-				if firstDefault != nil {
-					add(SeverityWarning, e.Keyword.Pos(), e.Keyword.End(), "there is already a default entry on line %d; netrc readers use the first one", d.index.position(firstDefault.Pos()).Line+1)
-				} else {
-					firstDefault = e
-				}
-			} else if e.Name != nil {
-				key := strings.ToLower(e.Name.Text())
-				if prev, ok := machines[key]; ok {
-					add(SeverityWarning, e.Name.Pos(), e.Name.End(), "machine %s is already defined on line %d; netrc readers use the first entry", e.Name.Text(), d.index.position(prev.Pos()).Line+1)
-				} else {
-					machines[key] = e
-				}
-				if firstDefault != nil {
-					add(SeverityWarning, e.Keyword.Pos(), e.Keyword.End(), "machine entries should come before the default entry on line %d", d.index.position(firstDefault.Pos()).Line+1)
-				}
-			}
-			d.checkProperties(e, add)
-		case *ast.Macro:
-			switch {
-			case e.Name == nil:
-				add(SeverityWarning, e.Keyword.Pos(), e.Keyword.End(), "macdef without a name")
-			case macros[e.NameText()] != nil:
-				add(SeverityWarning, e.Name.Pos(), e.Name.End(), "macro %s is already defined on line %d; netrc readers use the first one", e.NameText(), d.index.position(macros[e.NameText()].Pos()).Line+1)
-			default:
-				macros[e.NameText()] = e
-			}
-			if !e.Terminated() && e.ContentOffset >= 0 {
-				add(SeverityInformation, e.Keyword.Pos(), e.ContentOffset+len(e.Content), "macro body runs to the end of the file; end it with an empty line")
-			}
-			checkStray(e.Trailing, "after a macro")
-		}
-	}
-
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i].Range.Start, out[j].Range.Start
-		return a.Line < b.Line || (a.Line == b.Line && a.Character < b.Character)
-	})
-	return out
-}
-
-func (d *document) checkProperties(m *ast.Machine, add func(int, int, int, string, ...any)) {
-	seen := map[string]bool{}
-	for _, n := range m.Body {
-		switch n := n.(type) {
-		case *ast.Trivia:
-			if n.Kind == ast.Junk {
-				add(SeverityWarning, n.Pos(), n.End(), "unknown token %q is ignored", n.Text)
-			}
-		case *ast.Property:
-			key := n.Key.Name()
-			if seen[key] {
-				add(SeverityWarning, n.Key.Pos(), n.Key.End(), "duplicate %s; netrc readers use the first one", key)
-			}
-			seen[key] = true
-			if n.Value == nil {
-				add(SeverityWarning, n.Key.Pos(), n.Key.End(), "%s has no value", key)
-				continue
-			}
-			if kw := ast.KeywordOf(n.Value.Raw); kw != "" && !n.Value.Quoted() {
-				add(SeverityInformation, n.Value.Pos(), n.Value.End(), "the %s is the keyword %q; a value may be missing before it", key, n.Value.Raw)
-			}
-		}
-	}
 }
 
 // Completion
@@ -172,7 +63,22 @@ func keywordItem(kw string) CompletionItem {
 
 func (d *document) completion(offset int) []CompletionItem {
 	c := ast.CursorAt(d.text, offset)
-	if c.Context != ast.KeywordContext {
+	switch c.Context {
+	case ast.ValueContext:
+		return d.valueCompletion(c, offset)
+	case ast.MacroContext:
+		if m := d.macroNameAt(offset); m != nil && strings.HasPrefix("init", c.Prefix) && d.file.Macro("init") == nil {
+			return []CompletionItem{{
+				Label:         "init",
+				Kind:          completionKindKeyword,
+				Detail:        "macro run after auto-login",
+				Documentation: &markupContent{Kind: "markdown", Value: "ftp runs the macro named `init` after logging in automatically."},
+				TextEdit:      &TextEdit{Range: d.index.rangeOf(c.PrefixStart, offset), NewText: "init"},
+			}}
+		}
+		return []CompletionItem{}
+	case ast.KeywordContext:
+	default:
 		return []CompletionItem{}
 	}
 	keywords := []string{"machine", "default", "macdef"}
@@ -200,6 +106,34 @@ func (d *document) completion(offset int) []CompletionItem {
 				Range:   replace,
 				NewText: "machine ${1:host}\n  login ${2:user}\n  password ${3:password}\n",
 			},
+		})
+	}
+	return items
+}
+
+// valueCompletion suggests the logins and accounts already in the file.
+// Passwords are not suggested, so the editor does not spread reused ones.
+func (d *document) valueCompletion(c ast.Cursor, offset int) []CompletionItem {
+	items := []CompletionItem{}
+	if c.Key != "login" && c.Key != "account" {
+		return items
+	}
+	seen := map[string]bool{}
+	replace := d.index.rangeOf(c.PrefixStart, offset)
+	for _, p := range d.allProperties() {
+		if p.Key.Name() != c.Key || p.Value == nil || within(p.Value, offset) {
+			continue
+		}
+		text := p.Value.Text()
+		if seen[text] || !strings.HasPrefix(strings.ToLower(text), strings.ToLower(ast.Unquote(c.Prefix))) {
+			continue
+		}
+		seen[text] = true
+		items = append(items, CompletionItem{
+			Label:    text,
+			Kind:     completionKindValue,
+			Detail:   c.Key + " used elsewhere in this file",
+			TextEdit: &TextEdit{Range: replace, NewText: ast.Quote(text)},
 		})
 	}
 	return items
@@ -370,6 +304,15 @@ type span struct {
 }
 
 func (d *document) semanticTokens() []uint32 {
+	return d.encodeTokens(d.tokenSpans(), 0, len(d.text))
+}
+
+// semanticTokensRange returns the tokens that overlap [start, end].
+func (d *document) semanticTokensRange(start, end int) []uint32 {
+	return d.encodeTokens(d.tokenSpans(), start, end)
+}
+
+func (d *document) tokenSpans() []span {
 	var spans []span
 	addNode := func(n ast.Node, kind int) {
 		if n != nil && n.Pos() >= 0 {
@@ -417,13 +360,19 @@ func (d *document) semanticTokens() []uint32 {
 		}
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	return spans
+}
 
+func (d *document) encodeTokens(spans []span, from, to int) []uint32 {
 	// Encode as relative (line, start, length, type, modifiers) groups, one
 	// per line a span covers.
 	var data []uint32
 	prevLine, prevChar := 0, 0
 	for _, s := range spans {
 		for _, part := range d.splitLines(s.start, s.end) {
+			if part[1] < from || part[0] > to {
+				continue
+			}
 			startPos := d.index.position(part[0])
 			endPos := d.index.position(part[1])
 			length := endPos.Character - startPos.Character
@@ -462,27 +411,4 @@ func (d *document) splitLines(start, end int) [][2]int {
 		start += nl + 1
 	}
 	return parts
-}
-
-// Formatting
-
-// Format returns the formatted source, or false when it has syntax errors.
-func Format(text string) (string, bool) {
-	f, err := ast.Parse(text)
-	if err != nil {
-		return "", false
-	}
-	ast.Format(f)
-	return f.String(), true
-}
-
-func (d *document) formatting() []TextEdit {
-	formatted, ok := Format(d.text)
-	if !ok || formatted == d.text {
-		return []TextEdit{}
-	}
-	return []TextEdit{{
-		Range:   Range{Start: Position{}, End: d.index.end()},
-		NewText: formatted,
-	}}
 }

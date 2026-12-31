@@ -93,7 +93,24 @@ fmt.Print(f.String())
 
 ## Language server
 
-The `lsp` package is a Language Server Protocol server for netrc files, with diagnostics (syntax errors, duplicate entries and properties, a misplaced or repeated `default`, properties outside an entry, unknown tokens, missing values and unterminated macros), keyword completion, hover, a document outline, semantic highlighting and formatting.
+The `lsp` package is a Language Server Protocol server for netrc files. It supports:
+
+| Feature | What it does |
+| --- | --- |
+| Diagnostics | Syntax errors, duplicate entries, properties and macros, a misplaced or repeated `default`, properties outside an entry, unknown tokens, missing values, keywords used as values and unterminated macros. Pushed, or pulled when the client supports it. |
+| Quick fixes | A fix for most diagnostics, such as removing a duplicate, closing a quote or ending a macro. `source.fixAll` applies the fixes that only add text. |
+| Refactorings | Put an entry on one line or one property per line, quote or unquote a value, and add a missing `login`, `password` or `account`. |
+| Completion | Keywords, a machine entry snippet, logins and accounts already in the file, and the `init` macro name. Passwords are never suggested. |
+| Hover and signature help | What each keyword means, an entry's properties, a value, and a macro's body. |
+| Navigation | Go to definition and declaration (the entry netrc readers use), references across open files, document highlights and document links for hostnames. |
+| Rename | Machine names, macro names and values, such as a password shared by several entries. |
+| Outline and search | Document symbols and workspace symbols. |
+| Folding and selection | Fold entries, macros and comment blocks, and expand the selection from a token to its property, entry and file. |
+| Highlighting | Semantic tokens, in full, by range or as a delta. |
+| Inlay hints | Labels on ignored duplicates, the `default` fallback and the `init` macro. |
+| Formatting | Document, range and on-type formatting, following the editor's indentation settings and editing only the lines that change. |
+
+Positions can be counted in UTF-8, UTF-16 or UTF-32, as the client prefers, and documents sync incrementally.
 
 ```go
 err := lsp.Serve(ctx, os.Stdin, os.Stdout, lsp.Options{Version: version})

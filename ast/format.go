@@ -19,6 +19,11 @@ const FormatIndent = "  "
 // Values, comments and macro bodies are kept exactly as written. The file
 // keeps its line ending style.
 func Format(f *File) {
+	FormatWith(f, FormatIndent)
+}
+
+// FormatWith is Format with a different property indentation, such as a tab.
+func FormatWith(f *File, indent string) {
 	nl := f.Newline()
 	f.Header = formatLines(f.Header, "", nl, false)
 	for i, e := range f.Entries {
@@ -30,7 +35,7 @@ func Format(f *File) {
 			if e.Name != nil {
 				e.NameSep = []*Trivia{space()}
 			}
-			e.Body = formatLines(e.Body, FormatIndent, nl, true)
+			e.Body = formatLines(e.Body, indent, nl, true)
 			e.Body = append(e.Body, whitespace(nl))
 			if !last {
 				e.Body = append(e.Body, whitespace(nl))

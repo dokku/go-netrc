@@ -38,7 +38,7 @@ func (m *Machine) Set(key, value string) *Property {
 		_ = m.SetName("")
 	}
 	nl := newlineOf(m)
-	indent := m.indent()
+	indent := m.Indent()
 	p := &Property{
 		Key:   &Keyword{Text: key, Offset: -1},
 		Sep:   []*Trivia{{Kind: Whitespace, Text: " ", Offset: -1}},
@@ -80,9 +80,9 @@ func (m *Machine) Unset(key string) {
 	m.Body = body
 }
 
-// indent returns the indentation of the first property that starts a line,
-// or two spaces when no property does.
-func (m *Machine) indent() string {
+// Indent returns the indentation of the entry's properties: that of the first
+// property that starts a line, or two spaces.
+func (m *Machine) Indent() string {
 	for i, n := range m.Body {
 		if _, ok := n.(*Property); !ok || i == 0 {
 			continue
